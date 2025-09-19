@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Vehicle Movement Simulation</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+<link rel="stylesheet" href="https://unpkg.com/leaflet-routing-machine/dist/leaflet-routing-machine.css" />
+<style>
+  body { margin:0; font-family: Arial, sans-serif; }
+  #map { height: 60vh; width: 100%; }
+  .controls { padding:10px; background:#f1f1f1; display:flex; gap:10px; flex-wrap:wrap; }
+  button, select { padding:6px 12px; font-size:14px; }
+  #info { padding:10px; background:#f1f1f1; font-size:14px; }
+  #directions { max-height: 20vh; overflow-y: auto; padding:10px; background:#f9f9f9; border-top:1px solid #ccc; font-size:13px; }
+  #directions p { margin:4px 0; }
+</style>
+</head>
+<body>
+
+<div class="controls">
+  <button id="playBtn">Play</button>
+  <button id="pauseBtn">Pause</button>
+  <label for="speedSelect">Speed:</label>
+  <select id="speedSelect">
+    <option value="1">1x</option>
+    <option value="1.5">1.5x</option>
+    <option value="2">2x</option>
+  </select>
+  <label for="filterSelect">Filter:</label>
+  <select id="filterSelect">
+    <option value="all">All</option>
+    <option value="today">Today</option>
+    <option value="yesterday">Yesterday</option>
+    <option value="lastweek">Last Week</option>
+    <option value="thismonth">This Month</option>
+    <option value="prevmonth">Previous Month</option>
+  </select>
+</div>
+
+<div id="map"></div>
+<div id="info">Coords: -,- | Speed: - | Battery: - | Time: - | Location: -</div>
+<div id="directions"></div>
+
+<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+<script src="https://rawcdn.githack.com/bbecquet/Leaflet.RotatedMarker/master/leaflet.rotatedMarker.js"></script>
+<script src="https://unpkg.com/leaflet-routing-machine/dist/leaflet-routing-machine.min.js"></script>
+
+<script>
+// --- Initialize Map ---
+const map = L.map('map').setView([17.385044, 78.486671], 15);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap contributors' }).addTo(map);
+
+// --- Car Icon (Mercedes) ---
+const carIcon = L.icon({
+  iconUrl: 'car-icon.PNG', 
+  iconSize: [40, 40],
+  iconAnchor: [20, 20]
+});
+
+// --- Variables ---
+let fullRoute = [], route = [], marker, polyline, index = 0, isPlaying = false;
+let animationTimeout, speedMultiplier = 1, lastGeocodeTime = 0;
+let destLat = null, destLng = null, destinationRoute = null, routingControl = null, routeInstructions = [];
+
+// --- Load Route JSON ---
+fetch('dummy-route.json')
+.then(res => res.json())
+.then(data => {
+  fullRoute = data;
+  applyFilter('all');
+});
+
+// --- Haversine distance ---
+function haversine(lat1, lon1, lat2, lon2){
+  const R = 6371;
+  const dLat = (lat2-lat1)*Math.PI/180;
+  const dLon = (lon2-lon1)*Math.PI/180;
+  const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.sin(dLon/2)**2;
+  return R*2*Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+// --- Show car popup ---
+function showCarPopup(point, latLng){
+  const popup = L.popup({offset:[0,-25]}).setLatLng(latLng).setContent('Fetching address...').openOn(map);
+  fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${latLng[0]}&lon=${latLng[1]}`)
+  .then(res=>res.json())
+  .then(data=>{
+    const address = data.display_name || 'Address not found';
+    popup.setContent(
+      `<b>Car Details</b><br>Battery: ${point.battery}%<br>Time: ${new Date(point.timestamp).toLocaleString()}<br>Coords: ${latLng[0].toFixed(5)}, ${latLng[1].toFixed(5)}<br>Location: ${address}`
+    ).openOn(map);
+  }).catch(()=>{ popup.setContent(`<b>Car Details</b><br>Battery: ${point.battery}%<br>Time: ${new Date(point.timestamp).toLocaleString()}<br>Coords: ${latLng[0].toFixed(5)}, ${latLng[1].toFixed(5)}<br>Location: Not available`).openOn(map); });
+}
+
+// --- Update info panel ---
+function updateInfo(point, speed=0, latLng){
+  const info = document.getElementById('info');
+  const now = Date.now();
+  if(latLng && (now - lastGeocodeTime > 2000)){
+    lastGeocodeTime = now;
+    fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${latLng[0]}&lon=${latLng[1]}`)
+    .then(res=>res.json())
+    .then(data=>{
+      const address = data.display_name || 'Address not found';
+      info.textContent = `Coords: ${point.latitude.toFixed(5)}, ${point.longitude.toFixed(5)} | Speed: ${(speed*speedMultiplier).toFixed(2)} km/h | Battery: ${point.battery}% | Time: ${new Date(point.timestamp).toLocaleTimeString()} | Location: ${address}`;
+    }).catch(()=>{ info.textContent=`Coords: ${point.latitude.toFixed(5)}, ${point.longitude.toFixed(5)} | Speed: ${(speed*speedMultiplier).toFixed(2)} km/h | Battery: ${point.battery}% | Time: ${new Date(point.timestamp).toLocaleTimeString()} | Location: Not available`; });
+  } else {
+    info.textContent=`Coords: ${point.latitude.toFixed(5)}, ${point.longitude.toFixed(5)} | Speed: ${(speed*speedMultiplier).toFixed(2)} km/h | Battery: ${point.battery}% | Time: ${new Date(point.timestamp).toLocaleTimeString()}`;
+  }
+}
+
+// --- Filter route ---
+function applyFilter(type){
+  const now = new Date();
+  route = fullRoute.filter(p=>{
+    const d = new Date(p.timestamp);
+    const diffDays = (now - d)/(1000*60*60*24);
+    switch(type){
+      case 'today': return diffDays < 1;
+      case 'yesterday': return diffDays >=1 && diffDays <2;
+      case 'lastweek': return diffDays <7;
+      case 'thismonth': return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
+      case 'prevmonth': const prev = new Date(); prev.setMonth(now.getMonth()-1); return d.getMonth() === prev.getMonth() && d.getFullYear() === prev.getFullYear();
+      default: return true;
+    }
+  });
+  resetAnimation();
+}
+
+// --- Reset animation ---
+function resetAnimation(){
+  index = 0;
+  destinationRoute = null;
+  routeInstructions = [];
+  document.getElementById('directions').innerHTML = '';
+  if(polyline) polyline.remove();
+  if(marker) marker.remove();
+  if(route.length>0){
+    marker = L.marker([route[0].latitude, route[0].longitude], {icon:carIcon, rotationAngle:0}).addTo(map);
+    polyline = L.polyline([], {color:'blue'}).addTo(map);
+    map.setView([route[0].latitude, route[0].longitude], 15);
+    marker.on('click', ()=>showCarPopup(route[index],[marker.getLatLng().lat, marker.getLatLng().lng]));
+  }
+  document.getElementById('info').textContent='Coords: -,- | Speed: - | Battery: - | Time: - | Location: -';
+}
+
+// --- Animate predefined route ---
+function animateToNextPoint(){
+  if(index >= route.length-1){ isPlaying=false; return; }
+  const start=route[index], end=route[index+1];
+  const t1=new Date(start.timestamp).getTime();
+  const t2=new Date(end.timestamp).getTime();
+  const timeDiffHours=(t2-t1)/(1000*60*60);
+  const distanceKm=haversine(start.latitude,start.longitude,end.latitude,end.longitude);
+  const speedKmh = timeDiffHours>0? distanceKm/timeDiffHours:0;
+
+  let stepCount=0, steps=50;
+  const latDiff=(end.latitude-start.latitude)/steps;
+  const lngDiff=(end.longitude-start.longitude)/steps;
+  const angle = Math.atan2(end.longitude-start.longitude, end.latitude-start.latitude)*180/Math.PI;
+
+  function step(){
+    if(!isPlaying) return;
+    const newLat=start.latitude+latDiff*stepCount;
+    const newLng=start.longitude+lngDiff*stepCount;
+    const latLng=[newLat,newLng];
+    marker.setLatLng(latLng);
+    marker.setRotationAngle(angle);
+    polyline.addLatLng(latLng);
+    map.panTo(latLng,{animate:true});
+    updateInfo(end, speedKmh, latLng);
+    stepCount++;
+    if(stepCount<=steps) animationTimeout=setTimeout(step, 50/speedMultiplier);
+    else { index++; animateToNextPoint(); }
+  }
+  step();
+}
+
+// --- Map click to set destination ---
+map.on('click', e=>{
+  destLat = e.latlng.lat; destLng = e.latlng.lng;
+  if(routingControl) map.removeControl(routingControl);
+  routingControl = L.Routing.control({
+    waypoints: [marker.getLatLng(), L.latLng(destLat,destLng)],
+    routeWhileDragging:false,
+    show:false,
+    createMarker:()=>null
+  }).addTo(map);
+  routingControl.on('routesfound', function(e){
+    const routeObj = e.routes[0];
+    destinationRoute = routeObj.coordinates.map(c=>[c.lat,c.lng]);
+    polyline.setLatLngs([marker.getLatLng()]);
+    routeInstructions = routeObj.instructions.map(i=>`<p>${i.text} | ${i.distance} m | ${Math.round(i.time/60)} min</p>`);
+    document.getElementById('directions').innerHTML = routeInstructions.join('');
+    document.getElementById('info').textContent=`Route ready to destination. Click Play to move.`;
+  });
+});
+
+// --- Move to destination ---
+function moveToDestination(){
+  if(!destinationRoute || destinationRoute.length===0){ isPlaying=false; return; }
+  let stepCount=0, steps=destinationRoute.length;
+  function step(){
+    if(!isPlaying) return;
+    const point=destinationRoute[stepCount];
+    marker.setLatLng(point);
+    polyline.addLatLng(point);
+    map.panTo(point,{animate:true});
+    updateInfo(route[index],0,[point[0], point[1]]);
+    stepCount++;
+    if(stepCount<steps) animationTimeout=setTimeout(step,50/speedMultiplier);
+    else { isPlaying=false; destinationRoute=null; }
+  }
+  step();
+}
+
+// --- Controls ---
+document.getElementById('pauseBtn').addEventListener('click', ()=>{ isPlaying=false; clearTimeout(animationTimeout); });
+document.getElementById('speedSelect').addEventListener('change', e=>speedMultiplier=parseFloat(e.target.value));
+document.getElementById('filterSelect').addEventListener('change', e=>applyFilter(e.target.value));
+document.getElementById('playBtn').addEventListener('click', ()=>{
+  if(!isPlaying){
+    isPlaying=true;
+    if(destinationRoute && destinationRoute.length>0){ moveToDestination(); }
+    else if(route.length>1){ animateToNextPoint(); }
+    else{ alert("No route to play!"); isPlaying=false; }
+  }
+});
+</script>
+</body>
+</html>
